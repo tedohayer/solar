@@ -1,4 +1,4 @@
-# solar
+# 🌅 solar
 
 Quick terminal readout of solar production and home consumption from a local
 Enphase IQ Gateway (Envoy). Python 3 standard library only, no dependencies.
