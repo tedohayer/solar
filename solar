@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""solar: current and today's solar production / home consumption from a local
+Enphase IQ Gateway (Envoy).
+
+Usage:
+    solar            one-line summary (fast, quiet on failure)
+    solar --full     full details
+    solar --json     machine-readable (full details)
+
+Token: $ENVOY_TOKEN, or ~/.config/enphase/token
+Host:  $ENVOY_HOST (default envoy.local)
+"""
+import json
+import os
+import ssl
+import sys
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+HOST = os.environ.get("ENVOY_HOST", "envoy.local")
+TOKEN_FILE = Path.home() / ".config" / "enphase" / "token"
+STATE_FILE = Path.home() / ".local" / "state" / "enphase" / "baseline.json"
+
+# The gateway uses a self-signed certificate.
+_SSL = ssl.create_default_context()
+_SSL.check_hostname = False
+_SSL.verify_mode = ssl.CERT_NONE
+
+
+# ── gateway access ────────────────────────────────────────────────────────────
+
+def load_token() -> str:
+    tok = os.environ.get("ENVOY_TOKEN")
+    if tok:
+        return tok.strip()
+    if TOKEN_FILE.exists():
+        return TOKEN_FILE.read_text().strip()
+    sys.exit(f"No token: set ENVOY_TOKEN or write it to {TOKEN_FILE}")
+
+
+def get(path: str, token: str, timeout: float = 15):
+    req = urllib.request.Request(
+        f"https://{HOST}{path}",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, context=_SSL, timeout=timeout) as r:
+        return json.load(r)
+
+
+def try_get(path, token, timeout=15, attempts=2):
+    """For optional detail sections: None instead of an exception.
+    The gateway is slow and occasionally drops a request, so retry once."""
+    for _ in range(attempts):
+        try:
+            return get(path, token, timeout)
+        except Exception:
+            pass
+    return None
+
+
+# ── "today" from meter counters ───────────────────────────────────────────────
+# The gateway's own daily consumption figures are wrong on this firmware, and
+# its "total-consumption" report is a copy of net-consumption (the CT sits at
+# the grid). So: home = production meter + net meter, and today's energy is the
+# change in those two counters since the first run of the day. The net counter
+# is signed (it runs backwards while exporting). Run once just after midnight
+# for full-day totals.
+
+def counters_today(prod_wh, net_wh):
+    """Returns (prod_delta, net_delta, since) relative to today's baseline."""
+    today = datetime.now().date().isoformat()
+    try:
+        state = json.loads(STATE_FILE.read_text())
+    except (OSError, ValueError):
+        state = {}
+    if state.get("date") != today or state.get("prod_wh") is None or state.get("net_wh") is None:
+        state = {
+            "date": today,
+            "since": datetime.now().strftime("%H:%M"),
+            "prod_wh": prod_wh,
+            "net_wh": net_wh,
+        }
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        STATE_FILE.write_text(json.dumps(state))
+    return prod_wh - state["prod_wh"], net_wh - state["net_wh"], state["since"]
+
+
+# ── data collection ───────────────────────────────────────────────────────────
+
+def fetch_core(token, timeout=15) -> dict:
+    # Meter reports (~0.2 s) instead of /production.json (1-5 s on this gateway).
+    energy = get("/ivp/pdm/energy", token, timeout)
+    cons = {r.get("reportType"): r.get("cumulative", {})
+            for r in get("/ivp/meters/reports/consumption", token, timeout)}
+    try:
+        prod = get("/ivp/meters/reports/production", token, timeout).get("cumulative", {})
+    except Exception:
+        prod = {}
+
+    pcu = energy.get("production", {}).get("pcu", {})
+    net = cons.get("net-consumption")
+
+    prod_w = prod.get("currW", pcu.get("wattsNow"))
+    net_w = net.get("currW") if net else None  # + importing, - exporting
+    d = {
+        "production_w": prod_w,
+        "consumption_w": prod_w + net_w if prod_w is not None and net_w is not None else None,
+        "net_w": net_w,
+        "production_today_wh": pcu.get("wattHoursToday"),
+        "production_7d_wh": pcu.get("wattHoursSevenDays"),
+        "production_lifetime_wh": pcu.get("wattHoursLifetime"),
+        "consumption_today_wh": None,
+        "grid_today_wh": None,  # + net import, - net export
+        "today_since": None,
+    }
+    if net and prod.get("whDlvdCum") is not None and net.get("whDlvdCum") is not None:
+        dp, dn, since = counters_today(prod["whDlvdCum"], net["whDlvdCum"])
+        d["consumption_today_wh"] = max(0.0, dp + dn)
+        d["grid_today_wh"] = dn
+        if since != "00:00":
+            d["today_since"] = since
+    return d
+
+
+def fetch_details(token, d):
+    """Extra sections for the full view. Each is optional."""
+    dev = try_get("/ivp/pdm/device_data", token) or {}
+    inverters = []
+    for v in dev.values():
+        if not (isinstance(v, dict) and v.get("devName") == "pcu"):
+            continue
+        ch = (v.get("channels") or [{}])[0]
+        wh, w, last = ch.get("wattHours", {}), ch.get("watts", {}), ch.get("lastReading", {})
+        inverters.append({
+            "serial": v.get("sn"),
+            "now_w": w.get("now"),
+            "peak_w": w.get("max"),
+            "today_wh": wh.get("today"),
+            "yesterday_wh": wh.get("yesterday"),
+            "week_wh": wh.get("week"),
+            "temp_c": last.get("channelTemp"),
+            "last_report": last.get("endDate"),
+        })
+    inverters.sort(key=lambda i: i["serial"] or "")
+    d["inverters"] = inverters
+    if inverters:
+        d["production_yesterday_wh"] = sum(i["yesterday_wh"] or 0 for i in inverters)
+
+    inv = try_get("/inventory.json", token) or []
+    pcus = next((g["devices"] for g in inv if g.get("type") == "PCU"), [])
+    d["inverter_status"] = {
+        "total": len(pcus),
+        "producing": sum(1 for p in pcus if p.get("producing")),
+        "communicating": sum(1 for p in pcus if p.get("communicating")),
+    } if pcus else None
+
+    readings = try_get("/ivp/meters/readings", token)
+    if readings:
+        r = readings[0]
+        d["grid_voltage"] = r.get("voltage")
+        d["grid_freq"] = r.get("freq")
+
+    home = try_get("/home.json", token)
+    if home:
+        net = home.get("network", {})
+        wifi = next((i for i in net.get("interfaces", []) if i.get("type") == "wifi"), None)
+        d["wifi"] = (wifi["signal_strength"], wifi["signal_strength_max"]) if wifi else None
+        d["last_cloud_report"] = net.get("last_enlighten_report_time")
+    return d
+
+
+# ── formatting ────────────────────────────────────────────────────────────────
+
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def c(code, s):
+    return f"\033[{code}m{s}\033[0m" if COLOR else str(s)
+
+
+bold = lambda s: c("1", s)
+dim = lambda s: c("2", s)
+green = lambda s: c("32", s)
+yellow = lambda s: c("33", s)
+cyan = lambda s: c("36", s)
+
+
+def kw(w):
+    return "—" if w is None else f"{w / 1000:.2f} kW"
+
+
+def kwh(wh):
+    if wh is None:
+        return "—"
+    if wh >= 1_000_000:
+        return f"{wh / 1_000_000:.2f} MWh"
+    return f"{wh / 1000:.2f} kWh"
+
+
+def ago(ts):
+    if not ts:
+        return "never"
+    s = int(datetime.now().timestamp() - ts)
+    if s < 90:
+        return "just now"
+    if s < 5400:
+        return f"{s // 60} min ago"
+    if s < 172800:
+        return f"{s // 3600} h ago"
+    return f"{s // 86400} d ago"
+
+
+def bar(frac, width=14):
+    blocks = " ▏▎▍▌▋▊▉█"
+    frac = max(0.0, min(1.0, frac))
+    full, rem = divmod(round(frac * width * 8), 8)
+    s = "█" * full + (blocks[rem] if rem else "")
+    return s.ljust(width)
+
+
+def grid_text(net_w):
+    if net_w is None:
+        return None
+    if abs(net_w) < 20:
+        return dim("balanced")
+    if net_w > 0:
+        return yellow(f"{kw(net_w)} importing")
+    return green(f"{kw(-net_w)} exporting")
+
+
+def print_motd(d):
+    parts = [f"{yellow('☀')} {bold(kw(d['production_w']))} solar"]
+    if d["consumption_w"] is not None:
+        parts.append(f"{kw(d['consumption_w'])} home")
+    if d["net_w"] is not None:
+        parts.append(f"grid {grid_text(d['net_w'])}")
+    parts.append(f"{bold(kwh(d['production_today_wh']))} today")
+    print(dim(" · ").join(parts))
+
+
+def row(label, value, note=""):
+    print(f"    {dim(label.ljust(13))}{value}" + (f"  {dim(note)}" if note else ""))
+
+
+def print_full(d):
+    print()
+    print(f"  {yellow('☀')} {bold('Solar')}  {dim(datetime.now().strftime('%a %b %-d  %H:%M'))}")
+
+    print(f"\n  {cyan('NOW')}")
+    row("Solar", bold(kw(d["production_w"])))
+    row("Home", kw(d["consumption_w"]))
+    if d["net_w"] is not None:
+        row("Grid", grid_text(d["net_w"]))
+    if d["production_w"] is not None and d["consumption_w"]:
+        pct = min(100, round(100 * d["production_w"] / d["consumption_w"]))
+        row("Self-power", f"{pct}%", "of home load covered by solar")
+
+    print(f"\n  {cyan('PRODUCTION')}")
+    row("Today", bold(kwh(d["production_today_wh"])))
+    if d.get("production_yesterday_wh") is not None:
+        row("Yesterday", kwh(d["production_yesterday_wh"]))
+    row("Last 7 days", kwh(d["production_7d_wh"]))
+    row("Lifetime", kwh(d["production_lifetime_wh"]))
+
+    print(f"\n  {cyan('CONSUMPTION')}")
+    since = d["today_since"]
+    note = f"since {since} (first run today)" if since else ""
+    row("Today", kwh(d["consumption_today_wh"]), note)
+    g = d["grid_today_wh"]
+    if g is not None:
+        row("Grid today", yellow(f"{kwh(g)} net import") if g >= 0
+            else green(f"{kwh(-g)} net export"), note)
+
+    invs = d.get("inverters") or []
+    if invs:
+        st = d.get("inverter_status")
+        head = f"{len(invs)} panels"
+        if st:
+            head += f" · {st['producing']} producing · {st['communicating']} reporting"
+        print(f"\n  {cyan('PANELS')}  {dim(head)}")
+        best = max((i["today_wh"] or 0) for i in invs) or 1
+        todays = sorted(i["today_wh"] or 0 for i in invs)
+        median = todays[len(todays) // 2]
+        print(dim(f"    {'serial':<14}{'now':>7}{'today':>9}{'peak':>7}  {'':14}  temp  last report"))
+        for i in invs:
+            t = i["today_wh"] or 0
+            line = (f"    {i['serial']:<14}{(i['now_w'] or 0):>6}W{t:>7}Wh"
+                    f"{(i['peak_w'] or 0):>6}W  {bar(t / best)}"
+                    f"  {('%d°C' % i['temp_c']) if i['temp_c'] is not None else '—':>4}"
+                    f"  {dim(ago(i['last_report']))}")
+            low = median > 0 and t < 0.75 * median
+            print(yellow(line + "  ← low") if low else line)
+
+    else:
+        print(f"\n  {cyan('PANELS')}  {dim('unavailable (gateway did not respond)')}")
+
+    print(f"\n  {cyan('SYSTEM')}")
+    if d.get("grid_voltage") is not None:
+        row("Grid", f"{d['grid_voltage']:.1f} V · {d['grid_freq']:.2f} Hz")
+    if d.get("wifi"):
+        row("Wi-Fi", f"{d['wifi'][0]}/{d['wifi'][1]}")
+    if "last_cloud_report" in d:
+        row("Enlighten", f"reported {ago(d['last_cloud_report'])}")
+    row("Gateway", HOST)
+    print()
+
+
+# ── main ──────────────────────────────────────────────────────────────────────
+
+def main():
+    args = sys.argv[1:]
+    token = load_token()
+
+    if not ({"--full", "--json"} & set(args)):
+        try:
+            d = fetch_core(token, timeout=3)
+        except Exception:
+            print(dim("☀ solar: gateway unreachable"))
+            return
+        print_motd(d)
+        return
+
+    try:
+        d = fetch_core(token)
+    except urllib.error.HTTPError as e:
+        sys.exit("401 Unauthorized: token is invalid or expired."
+                 if e.code == 401 else f"Gateway error: {e}")
+    except OSError as e:
+        sys.exit(f"Can't reach gateway at {HOST}: {e}")
+    fetch_details(token, d)
+
+    if "--json" in args:
+        print(json.dumps(d, indent=2))
+    else:
+        print_full(d)
+
+
+if __name__ == "__main__":
+    main()
