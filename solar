@@ -10,10 +10,12 @@ Usage:
 Options:
     -f, --fahrenheit   show panel temperatures in °F
     -c, --celsius      show panel temperatures in °C (default)
+    --batch            fetch panel data one panel per request (gentler on
+                       the gateway, slower); --no-batch to turn it off
 
 Token:  $ENVOY_TOKEN, or ~/.config/enphase/token
 Host:   $ENVOY_HOST (default envoy.local)
-Config: ~/.config/enphase/config.json, e.g. {"temp_unit": "F"}
+Config: ~/.config/enphase/config.json, e.g. {"temp_unit": "F", "batch": true}
 """
 import json
 import os
@@ -139,30 +141,55 @@ def fetch_core(token, timeout=15) -> dict:
     return d
 
 
-def fetch_details(token, d):
-    """Extra sections for the full view. Each is optional."""
-    dev = try_get("/ivp/pdm/device_data", token) or {}
-    inverters = []
-    for v in dev.values():
-        if not (isinstance(v, dict) and v.get("devName") == "pcu"):
-            continue
-        ch = (v.get("channels") or [{}])[0]
-        wh, w, last = ch.get("wattHours", {}), ch.get("watts", {}), ch.get("lastReading", {})
-        inverters.append({
-            "serial": v.get("sn"),
-            "now_w": w.get("now"),
-            "peak_w": w.get("max"),
-            "today_wh": wh.get("today"),
-            "yesterday_wh": wh.get("yesterday"),
-            "week_wh": wh.get("week"),
-            "temp_c": last.get("channelTemp"),
-            "last_report": last.get("endDate"),
-        })
-    inverters.sort(key=lambda i: i["serial"] or "")
-    d["inverters"] = inverters
-    if inverters:
-        d["production_yesterday_wh"] = sum(i["yesterday_wh"] or 0 for i in inverters)
+def parse_inverter(v):
+    ch = (v.get("channels") or [{}])[0]
+    wh, w, last = ch.get("wattHours", {}), ch.get("watts", {}), ch.get("lastReading", {})
+    return {
+        "serial": v.get("sn"),
+        "now_w": w.get("now"),
+        "peak_w": w.get("max"),
+        "today_wh": wh.get("today"),
+        "yesterday_wh": wh.get("yesterday"),
+        "week_wh": wh.get("week"),
+        "temp_c": last.get("channelTemp"),
+        "last_report": last.get("endDate"),
+    }
 
+
+def device_eid(chaneid):
+    """Inventory lists each microinverter's channel id (0x61nnnn11); its
+    device_data id is the matching device id (0x21nnnn00). Each per-device
+    response carries the serial, so a wrong guess is caught."""
+    return (chaneid & 0x00FFFF00) | 0x21000000
+
+
+def fetch_inverters(token, pcus):
+    """Per-panel data, one small request per panel instead of one big one:
+    the bulk /ivp/pdm/device_data response is ~35 KB and the gateway sometimes
+    times out building it. Returns None if the per-panel route doesn't work."""
+    if not pcus or not all(isinstance(p.get("chaneid"), int) for p in pcus):
+        return None
+    inverters, matched = [], 0
+    for p in pcus:
+        sn = p.get("serial_num")
+        r = try_get(f"/ivp/pdm/device_data?eid={device_eid(p['chaneid'])}", token, timeout=5) or {}
+        v = next((v for v in r.values() if isinstance(v, dict) and v.get("devName") == "pcu"), None)
+        if v and v.get("sn") == sn:
+            inverters.append(parse_inverter(v))
+            matched += 1
+        else:  # keep the panel in the table, with no readings
+            inverters.append(parse_inverter({"sn": sn}))
+    return inverters if matched else None
+
+
+def fetch_inverters_bulk(token):
+    dev = try_get("/ivp/pdm/device_data?devName=pcu", token) or {}
+    return [parse_inverter(v) for v in dev.values()
+            if isinstance(v, dict) and v.get("devName") == "pcu"]
+
+
+def fetch_details(token, d, batch=False):
+    """Extra sections for the full view. Each is optional."""
     inv = try_get("/inventory.json", token) or []
     pcus = next((g["devices"] for g in inv if g.get("type") == "PCU"), [])
     d["inverter_status"] = {
@@ -170,6 +197,14 @@ def fetch_details(token, d):
         "producing": sum(1 for p in pcus if p.get("producing")),
         "communicating": sum(1 for p in pcus if p.get("communicating")),
     } if pcus else None
+
+    inverters = fetch_inverters(token, pcus) if batch else None
+    if inverters is None:
+        inverters = fetch_inverters_bulk(token)
+    inverters.sort(key=lambda i: i["serial"] or "")
+    d["inverters"] = inverters
+    if inverters:
+        d["production_yesterday_wh"] = sum(i["yesterday_wh"] or 0 for i in inverters)
 
     readings = try_get("/ivp/meters/readings", token)
     if readings:
@@ -304,10 +339,13 @@ def print_full(d, unit="C"):
             head += f" · {st['producing']} producing · {st['communicating']} reporting"
         print(f"\n  {cyan('PANELS')}  {dim(head)}")
         best = max((i["today_wh"] or 0) for i in invs) or 1
-        todays = sorted(i["today_wh"] or 0 for i in invs)
+        todays = sorted(i["today_wh"] for i in invs if i["today_wh"] is not None) or [0]
         median = todays[len(todays) // 2]
         print(dim(f"    {'serial':<14}{'now':>7}{'today':>9}{'peak':>7}  {'':14}  {'temp':>5}  last report"))
         for i in invs:
+            if i["now_w"] is None and i["today_wh"] is None:
+                print(dim(f"    {i['serial']:<14}  no response from gateway"))
+                continue
             t = i["today_wh"] or 0
             line = (f"    {i['serial']:<14}{(i['now_w'] or 0):>6}W{t:>7}Wh"
                     f"{(i['peak_w'] or 0):>6}W  {bar(t / best)}"
@@ -340,6 +378,11 @@ def main():
         unit = "F"
     if {"-c", "--celsius"} & set(args):
         unit = "C"
+    batch = bool(config.get("batch", False))
+    if "--batch" in args:
+        batch = True
+    if "--no-batch" in args:
+        batch = False
     token = load_token()
 
     if not ({"--full", "--json"} & set(args)):
@@ -358,7 +401,7 @@ def main():
                  if e.code == 401 else f"Gateway error: {e}")
     except OSError as e:
         sys.exit(f"Can't reach gateway at {HOST}: {e}")
-    fetch_details(token, d)
+    fetch_details(token, d, batch)
 
     if "--json" in args:
         print(json.dumps(d, indent=2))

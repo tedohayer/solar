@@ -42,5 +42,10 @@ network (or connected over a VPN).
   `~/.local/state/enphase/baseline.json`. For midnight-to-midnight numbers,
   run it once just after midnight, e.g. with cron: `1 0 * * * ~/.local/bin/solar >/dev/null`.
 - **Produced today** comes from the inverters and lags the meter by up to ~15 min.
+- **Panel data** comes from one ~30 KB request by default. With `--batch` (or
+  `"batch": true` in the config) it's fetched one panel per request
+  (`/ivp/pdm/device_data?eid=…`) instead: slower, but easier on a gateway that
+  times out. If that doesn't work, it falls back to the single request.
+  `--no-batch` overrides the config.
 - Plain `solar` uses a 3 s timeout and prints one line even if the gateway is
   down, so it's safe to run from a shell startup file.
