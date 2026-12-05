@@ -25,6 +25,9 @@ $ solar --json    # everything as JSON
    ```
    Or set `ENVOY_TOKEN` instead.
 3. If the gateway isn't reachable as `envoy.local`, set `ENVOY_HOST` to its IP.
+4. Optional: to show panel temperatures in °F, create
+   `~/.config/enphase/config.json` with `{"temp_unit": "F"}`. The
+   `--fahrenheit` / `--celsius` flags (`-f` / `-c`) override it per run.
 
 The machine has to be able to reach the gateway, so it needs to be on the same
 network (or connected over a VPN).

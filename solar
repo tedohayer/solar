@@ -7,8 +7,13 @@ Usage:
     solar --full     full details
     solar --json     machine-readable (full details)
 
-Token: $ENVOY_TOKEN, or ~/.config/enphase/token
-Host:  $ENVOY_HOST (default envoy.local)
+Options:
+    -f, --fahrenheit   show panel temperatures in °F
+    -c, --celsius      show panel temperatures in °C (default)
+
+Token:  $ENVOY_TOKEN, or ~/.config/enphase/token
+Host:   $ENVOY_HOST (default envoy.local)
+Config: ~/.config/enphase/config.json, e.g. {"temp_unit": "F"}
 """
 import json
 import os
@@ -21,6 +26,7 @@ from pathlib import Path
 HOST = os.environ.get("ENVOY_HOST", "envoy.local")
 TOKEN_FILE = Path.home() / ".config" / "enphase" / "token"
 STATE_FILE = Path.home() / ".local" / "state" / "enphase" / "baseline.json"
+CONFIG_FILE = Path.home() / ".config" / "enphase" / "config.json"
 
 # The gateway uses a self-signed certificate.
 _SSL = ssl.create_default_context()
@@ -57,6 +63,16 @@ def try_get(path, token, timeout=15, attempts=2):
         except Exception:
             pass
     return None
+
+
+def load_config() -> dict:
+    try:
+        return json.loads(CONFIG_FILE.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        print(f"solar: ignoring {CONFIG_FILE}: {e}", file=sys.stderr)
+        return {}
 
 
 # ── "today" from meter counters ───────────────────────────────────────────────
@@ -243,7 +259,15 @@ def row(label, value, note=""):
     print(f"    {dim(label.ljust(13))}{value}" + (f"  {dim(note)}" if note else ""))
 
 
-def print_full(d):
+def temp_text(temp_c, unit):
+    if temp_c is None:
+        return "—"
+    if unit == "F":
+        return f"{round(temp_c * 9 / 5 + 32)}°F"
+    return f"{round(temp_c)}°C"
+
+
+def print_full(d, unit="C"):
     print()
     print(f"  {yellow('☀')} {bold('Solar')}  {dim(datetime.now().strftime('%a %b %-d  %H:%M'))}")
 
@@ -282,12 +306,12 @@ def print_full(d):
         best = max((i["today_wh"] or 0) for i in invs) or 1
         todays = sorted(i["today_wh"] or 0 for i in invs)
         median = todays[len(todays) // 2]
-        print(dim(f"    {'serial':<14}{'now':>7}{'today':>9}{'peak':>7}  {'':14}  temp  last report"))
+        print(dim(f"    {'serial':<14}{'now':>7}{'today':>9}{'peak':>7}  {'':14}  {'temp':>5}  last report"))
         for i in invs:
             t = i["today_wh"] or 0
             line = (f"    {i['serial']:<14}{(i['now_w'] or 0):>6}W{t:>7}Wh"
                     f"{(i['peak_w'] or 0):>6}W  {bar(t / best)}"
-                    f"  {('%d°C' % i['temp_c']) if i['temp_c'] is not None else '—':>4}"
+                    f"  {temp_text(i['temp_c'], unit):>5}"
                     f"  {dim(ago(i['last_report']))}")
             low = median > 0 and t < 0.75 * median
             print(yellow(line + "  ← low") if low else line)
@@ -310,6 +334,12 @@ def print_full(d):
 
 def main():
     args = sys.argv[1:]
+    config = load_config()
+    unit = str(config.get("temp_unit", "C")).upper()[:1]
+    if {"-f", "--fahrenheit"} & set(args):
+        unit = "F"
+    if {"-c", "--celsius"} & set(args):
+        unit = "C"
     token = load_token()
 
     if not ({"--full", "--json"} & set(args)):
@@ -333,7 +363,7 @@ def main():
     if "--json" in args:
         print(json.dumps(d, indent=2))
     else:
-        print_full(d)
+        print_full(d, unit)
 
 
 if __name__ == "__main__":
